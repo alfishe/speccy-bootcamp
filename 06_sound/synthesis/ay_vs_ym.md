@@ -14,7 +14,7 @@ The General Instrument **AY-3-8910** (1978) and the Yamaha **YM2149F** (early 19
 2. **Volume DAC implementation**: logarithmic resistor ladders on both, but with measurably different values and step sizes
 3. **DC offset behavior**: YM sits at a constant +2V baseline; AY fluctuates between 0V and ~0.2V depending on envelope state
 
-These are **silicon-level DAC differences**, not register- or protocol-level. Software written for one chip will run identically on the other — the *audible* result will differ.
+These are **silicon-level DAC differences**, not register- or protocol-level. (One small register-level difference exists: what a read returns for the unused bits of a register; see [Register Select and Read-Back](#register-select-and-read-back).) Software written for one chip will run identically on the other — the *audible* result will differ.
 
 This article is the **canonical technical comparison** between the two chips, focused on what differs at the silicon and emulation level. It complements three existing articles:
 
@@ -79,6 +79,8 @@ Before diving into what differs, it is worth being explicit about what does **no
 | Property | Status | Notes |
 |---|---|---|
 | Register map | **Identical** | All 16 registers (R0–R15) have the same semantics on both chips |
+| Register select decode | **Identical** | Select values `#10`–`#FF` deselect the chip on both; see [Register Select and Read-Back](#register-select-and-read-back) |
+| Register read-back | **Differs** | AY reads unimplemented bits as 0, YM returns all 8 bits as written; see [Register Select and Read-Back](#register-select-and-read-back) |
 | Bus protocol (BC1/BDIR/BC2) | **Identical** | Same 3-pin mode-select timing |
 | Pinout | **Identical** (40-pin DIP, except YM's extra SEL pin) | Drop-in replacement in most designs |
 | Clock divider | **Identical** when YM's `SEL` is tied high | Internal ÷8 update rate |
@@ -476,6 +478,109 @@ Software emulators stop at the die. FPGA emulators stop at the I/O pin. Only a r
 
 ---
 
+## <a id="register-select-and-read-back"></a>Register Select and Read-Back: The Bus-Level Difference
+
+The DAC sections above are about what the chips *sound* like. This section is about what the CPU *reads*: one bus-level
+behavior both chips share and most emulators get wrong, and one where AY and YM really differ.
+
+### Sources
+
+| Source | What it settles | Chip |
+|---|---|---|
+| [AY-3-8910 die model](https://github.com/lvd2/ay-3-8910_reverse_engineered) (lvd2, gate-level Verilog traced from the decapped die, commit `cf8d14d`) | Select decode and read-back of every register, simulated | AY-3-8910 |
+| GI AY-3-8910 data manual, "Address mode" | Upper address DA7–DA4 / A9 / A8 is a mask-programmed chip select | AY-3-8910 |
+| Yamaha YM2149 data sheet (1992), "Description of pins" and "Register array" | Same chip select: A9 A8 = `01`, DA7–DA4 = `0000`; on a mismatch the bus goes to high impedance and the latched register address is kept | YM2149 |
+| [MAME `ay8910.cpp`](https://github.com/mamedev/mame/blob/master/src/devices/sound/ay8910.cpp) `ay8910_read_ym`, comment "Tested and confirmed on hardware" | Unused register bits: AY-3-8910 reads them as 0, YM2149 "no anomaly" (reads back what was written) | both |
+
+No gate-level YM2149 model exists, so the YM read-back rests on the MAME hardware note alone; the YM select behavior rests
+on the Yamaha data sheet, which agrees with the AY die model.
+
+### Method
+
+The die model was driven with ZX Spectrum 128 wiring (BC2 = 1, A8 = 1, /A9 = 0) at 1.75 MHz in Icarus Verilog, using
+the bench in [`assets/ay_select_sweep/`](assets/ay_select_sweep/) (Icarus lacks `trireg`, so
+`make_keeper_model.py` replaces those nets with bus keepers; the raw output is `ay_model_sweep.txt`). Three runs:
+
+1. **Read-back masks**: write `#FF` to each of R0–R15, select it again, read.
+2. **The usual detect routine**: select R1 (`OUT (#FFFD),1`), write `#05` (`OUT (#BFFD)`), read (`IN (#FFFD)`).
+3. **Select sweep, all 256 values**: reset, clear all registers, set R7 = `#C0` (both ports output), select R3 (a
+   valid register), then select `S`, read, write `#5A`, and compare all 16 registers with their known values.
+4. **Reset**: deselect with `#13`, pulse /RESET, read and write without a new select (`tb_ay_reset.v`).
+
+### Result 1: What a Read Returns After Writing `#FF`
+
+| Register | R0 | R1 | R2 | R3 | R4 | R5 | R6 | R7 | R8 | R9 | R10 | R11 | R12 | R13 | R14 | R15 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| Bits implemented | 8 | 4 | 8 | 4 | 8 | 4 | 5 | 8 | 5 | 5 | 5 | 8 | 8 | 4 | 8 | 8 |
+| **AY-3-8910** (die model) | `FF` | `0F` | `FF` | `0F` | `FF` | `0F` | `1F` | `FF` | `1F` | `1F` | `1F` | `FF` | `FF` | `0F` | `FF` | `FF` |
+| **YM2149** (MAME hardware note) | `FF` | `FF` | `FF` | `FF` | `FF` | `FF` | `FF` | `FF` | `FF` | `FF` | `FF` | `FF` | `FF` | `FF` | `FF` | `FF` |
+
+The AY has no storage for the unimplemented bits: they read as 0. The YM keeps all 8 bits of every register and returns
+them, although the generators still use only the implemented ones. This is the one register-level difference between
+the chips, and it is visible to software.
+
+### Result 2: The Detect Routine
+
+```z80
+        ld   bc,#FFFD
+        ld   a,1
+        out  (c),a          ; select R1
+        ld   b,#BF
+        ld   a,#05
+        out  (c),a          ; R1 = #05
+        ld   b,#FF
+        in   a,(c)          ; read R1
+        cp   #05            ; Z = chip present
+```
+
+| Value written to R1 | AY-3-8910 | YM2149 | No chip |
+|---|---|---|---|
+| `#05` (the routine above) | `#05` (die model) | `#05` | idle bus, usually `#FF` |
+| `#55` | `#05` | `#55` | idle bus |
+
+With `#05` the routine finds both chips and cannot tell them apart. Writing a value with the high nibble set, `#55`
+or `#F5`, and comparing the high nibble of the read tells AY from YM directly, without the envelope timing of
+[Method 1](#software-detection-routines). The common belief that "R1 bits 4–7 always read as zero" holds for the AY
+only.
+
+### Result 3: All 256 Register Select Values
+
+| Value selected | Bus on the next read | The next data write goes to | Source |
+|---|---|---|---|
+| `#00`–`#0F` | the selected register, masked as in Result 1 | that register | die model, all 16 checked |
+| `#10`–`#FF` (all 240) | **nothing drives it** (high impedance) | **nowhere**: no register changes, not even the one selected before | die model, all 240 identical |
+| `#10`–`#FF` on a YM2149 | high impedance | nowhere | Yamaha data sheet |
+
+A select with any of DA7–DA4 set is not a register number at all: it fails the chip-select compare, so the chip
+**deselects** itself. It stays deselected for reads and writes until the next select with DA7–DA4 = `0000`; the data
+sheets say the previous register address stays in the latch meanwhile, but it is not reachable until that new select
+replaces it. There is no mirroring (`#13` is not R3) and no
+"extra registers" above R15 on either chip.
+
+**Reset does not reselect the chip.** A second run (`tb_ay_reset.v`, output `ay_model_reset.txt`) selects `#13`,
+pulses /RESET, then reads and writes without a new select: the read finds the bus floating and the write changes no
+register. Reset clears the registers and the address latch, but the chip-select state survives it. Right after
+power-on that state is undefined in the model (it reads `x`), so software must select a register before its first
+access either way, which every ROM and player does. What the CPU reads from a deselected chip is whatever the machine's bus
+gives when nothing drives it: `#FF` on most Spectrum clones, the floating bus on others.
+
+### How Emulators Model It
+
+Checked in source, December 2026:
+
+| Emulator | Select `#10`–`#FF` | Unused bits on read | Read while deselected |
+|---|---|---|---|
+| MAME | **deselect** (all chip types) | **AY masked, YM as written** | `#FF` |
+| Unreal Speccy 0.39, UnrealSpeccyP | AY: mirror (`& #0F`); YM: deselect | masked on write for both | YM: `#FF` |
+| Xpeccy | AY: mirror; YM: 256 plain storage registers | AY masked, YM as written | YM: the stored byte |
+| ZEsarUX | mirror | masked on read, no AY/YM difference | n/a |
+| zxsp, Inspeccy | mirror | masked on write, no AY/YM difference | n/a |
+
+Only MAME matches the hardware on both points. Mirroring is the most common error: after a select of, say, `#1F` the hardware drops the
+next data writes, while a mirroring emulator writes them to R15.
+
+---
+
 ## <a id="software-detection-routines"></a>Software Detection Routines
 
 Software running on real hardware can sometimes detect whether it is running on an AY or YM. This is rarely useful (the register interface is identical), but it can matter for cross-platform demos that adjust their envelope periods based on the chip.
@@ -567,6 +672,8 @@ If you are building replacement hardware or upgrading a Spectrum:
 | Manufacturer | General Instrument | Yamaha (second-source) |
 | Year | 1978 | ~1981 |
 | Register map | 16 registers (R0–R15) | Identical |
+| Select `#10`–`#FF` | Deselects the chip (bus high-Z, writes dropped) | Identical |
+| Unused register bits on read | Read as 0 | Read back as written |
 | Pinout | DIP-40 (8910), DIP-28 (8912), DIP-24 (8913) | DIP-40 (with extra `SEL` pin) |
 | Volume DAC | 4-bit logarithmic | 4-bit logarithmic (different measured values) |
 | Envelope DAC | **4-bit (16 steps)** | **5-bit (32 steps)** |

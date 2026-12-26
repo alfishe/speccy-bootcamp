@@ -1,0 +1,6 @@
+RESET read (no select) ??
+RESET write then R0 ??
+deselect then reselect R3 0C
+after deselect read ZZ
+deselect, reset, read ZZ
+deselect, reset, write, R0 00
